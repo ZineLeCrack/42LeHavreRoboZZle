@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import dns from 'node:dns/promises';
+import { createHash } from "node:crypto";
 import { WebSocketServer } from 'ws';
 import {
   sleep,
@@ -13,11 +14,18 @@ import {
   countCollectible,
 } from '../src/game.js';
 
+const ADMIN_HASH = "f7af395455c61c3fa6fd0a2f0c5d2b08bc80b8c416637fd2aec9cba78353c334";
+const isAdminPassword = (pw) =>
+  createHash("sha256").update(String(pw)).digest("hex") === ADMIN_HASH;
+
 const NB_LEVEL = 15;
 const DEFAULT_DELTA = 420;
 const MIN_DELTA = 25;
 const MAX_DELTA = 1500;
 const MAX_STACK_DEPTH = 500;
+
+const MAX_LOGIN_FAILURES = 5;
+const LOGIN_LOCK_MS = 60 * 1000;
 
 const WIN = 0;
 const FUNCTION_OVER = 1;
@@ -39,6 +47,14 @@ function setProgress(player, level) {
 function parseLevel(value) {
   const level = Math.trunc(Number(value));
   return level >= 1 && level <= NB_LEVEL ? level : 1;
+}
+
+function ok(message) {
+  return { ok: true, message };
+}
+
+function fail(message) {
+  return { ok: false, message };
 }
 
 async function readLevel(mapsDir, level) {
@@ -84,6 +100,10 @@ class Lobby {
 
   get isTeam() {
     return this.players.length > 1;
+  }
+
+  get mode() {
+    return this.isTeam ? 'duo' : 'solo';
   }
 
   snapshot() {
@@ -147,6 +167,22 @@ class Lobby {
       if (p !== leaver)
         send(p, { type: 'left', name: leaver.name });
     }
+  }
+
+  // Changement de niveau forcé par un admin (fonctionne aussi en duo : les deux joueurs changent).
+  // Renvoie false si le lobby est occupé (chargement en cours), lève une erreur si le niveau est illisible.
+  async adminSetLevel(level) {
+    if (this.closed || this.busy) return false;
+    this.busy = true;
+    try {
+      this.stop();
+      this.popUp = null;
+      await this.loadLevel(level);
+    } finally {
+      this.busy = false;
+      this.broadcast();
+    }
+    return true;
   }
 
   async handle(player, msg) {
@@ -428,27 +464,28 @@ async function reverseName(ip) {
 }
 
 // Ordre de priorité :
-// 1. ?name=... dans l'URL (pseudo choisi par le joueur)
+// 1. ?name=... dans l'URL (pseudo choisi par le joueur) -> named = true
 // 2. hostname de la machine cliente (reverse DNS de son IP, y compris derrière un proxy)
 // 3. hostname du serveur si le client est sur la même machine
 // 4. l'IP brute en dernier recours
+// Seuls les joueurs "named" ont le droit de jouer.
 async function resolveName(req, url) {
   const forced = url.searchParams.get('name');
   if (forced) {
     const clean = forced.replace(/[\u0000-\u001f]/g, '').trim().slice(0, 32);
-    if (clean) return clean;
+    if (clean) return { name: clean, named: true };
   }
 
   const ip = getForwardedIp(req) || cleanIp(req.socket.remoteAddress);
 
   if (ip && isLocalIp(ip))
-    return shortName(os.hostname());
+    return { name: shortName(os.hostname()), named: false };
 
   const host = await reverseName(ip);
   if (host)
-    return host;
+    return { name: host, named: false };
 
-  return ip || 'player';
+  return { name: ip || 'player', named: false };
 }
 
 function canPair(a, b) {
@@ -459,6 +496,16 @@ export function attachGameServer(httpServer, { mapsDir }) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   const queue = [];
   const usedNames = new Set();
+
+  // Joueurs actuellement connectés (nom -> joueur).
+  const online = new Map();
+  // Joueurs enregistrés (nom -> { name, level, pendingLevel }). Gardé en mémoire :
+  // vidé au redémarrage du serveur.
+  const registry = new Map();
+  // Modes de jeu autorisés.
+  const modes = { solo: true, duo: true };
+  // Anti brute-force sur le mot de passe admin (ip -> { count, lockedUntil }).
+  const loginAttempts = new Map();
 
   // Si deux joueurs ont le même nom, on ajoute un suffixe : nom, nom-2, nom-3...
   function reserveName(base) {
@@ -548,23 +595,271 @@ export function attachGameServer(httpServer, { mapsDir }) {
     }
   }
 
+  // ---------------------------------------------------------------- Admin
+
+  function activeLobbies() {
+    const set = new Set();
+    for (const p of online.values()) {
+      if (p.lobby && !p.lobby.closed)
+        set.add(p.lobby);
+    }
+    return [...set];
+  }
+
+  function buildAdminState() {
+    const playing = activeLobbies().map((lobby) => ({
+      players: lobby.players.map((p) => p.name),
+      mode: lobby.mode,
+      level: lobby.level,
+    }));
+
+    const waiting = queue.map((p) => ({ name: p.name, level: p.level, mode: 'duo' }));
+
+    const players = [...registry.values()]
+      .map((entry) => {
+        const p = online.get(entry.name);
+        const live = p && p.entry === entry ? p : null;
+        const status = !live ? 'offline' : live.lobby ? 'playing' : live.queued ? 'queued' : 'idle';
+        return { name: entry.name, level: live ? live.level : entry.level, status };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    return { type: 'adminState', modes: { ...modes }, playing, queue: waiting, players };
+  }
+
+  function adminSetMode(mode, enabled) {
+    if (mode !== 'solo' && mode !== 'duo')
+      return fail('Unknown game mode.');
+    if (modes[mode] === enabled)
+      return ok(`${mode} mode already ${enabled ? 'enabled' : 'disabled'}.`);
+
+    modes[mode] = enabled;
+    for (const p of online.values())
+      send(p, { type: 'modes', modes: { ...modes } });
+
+    if (enabled)
+      return ok(`${mode} mode enabled.`);
+
+    const label = mode === 'solo' ? 'Solo' : 'Duo';
+    const message = `${label} mode was disabled by an admin.`;
+
+    if (mode === 'duo') {
+      for (const p of [...queue]) {
+        leaveQueue(p);
+        send(p, { type: 'error', message });
+      }
+    }
+
+    for (const lobby of activeLobbies()) {
+      if ((mode === 'duo') !== lobby.isTeam) continue;
+      const players = lobby.players;
+      lobby.dissolve();
+      for (const p of players)
+        send(p, { type: 'error', message });
+    }
+
+    return ok(`${label} mode disabled, players sent back to the menu.`);
+  }
+
+  async function adminSetLevel(name, rawLevel) {
+    const level = Number(rawLevel);
+    if (!Number.isInteger(level) || level < 1 || level > NB_LEVEL)
+      return fail(`Level must be an integer between 1 and ${NB_LEVEL}.`);
+
+    const p = online.get(name);
+    if (p) {
+      if (p.lobby) {
+        try {
+          const done = await p.lobby.adminSetLevel(level);
+          if (!done)
+            return fail(`${name}'s game is busy, try again in a moment.`);
+        } catch (err) {
+          return fail(`Unable to load level ${level} (${err.message})`);
+        }
+        return ok(p.lobby.isTeam
+          ? `Level ${level} set for ${name} and their teammate.`
+          : `Level ${level} set for ${name}.`);
+      }
+      if (p.queued) {
+        leaveQueue(p);
+        setProgress(p, level);
+        enqueue(p);
+        matchmake();
+        return ok(`Level ${level} set for ${name} (back in the queue).`);
+      }
+      setProgress(p, level);
+      return ok(`Level ${level} set for ${name}.`);
+    }
+
+    const entry = registry.get(name);
+    if (entry) {
+      entry.level = level;
+      entry.pendingLevel = level;
+      return ok(`Level ${level} will be applied when ${name} reconnects.`);
+    }
+
+    return fail(`Unknown player "${name}".`);
+  }
+
+  function adminMatch(nameA, nameB) {
+    if (!modes.duo)
+      return fail('Duo mode is disabled.');
+    if (nameA === nameB)
+      return fail('Pick two different players.');
+
+    const a = online.get(nameA);
+    const b = online.get(nameB);
+    if (!a || !b)
+      return fail('Both players must be online.');
+
+    // Les deux joueurs jouent au niveau le plus bas des deux.
+    const level = Math.min(a.level, b.level);
+
+    for (const p of [a, b]) {
+      leaveQueue(p);
+      if (p.lobby) {
+        const lobby = p.lobby;
+        const others = lobby.players.filter((q) => q !== a && q !== b);
+        lobby.dissolve();
+        for (const q of others)
+          send(q, { type: 'error', message: `An admin moved ${p.name} to another game.` });
+      }
+    }
+
+    setProgress(a, level);
+    setProgress(b, level);
+    createLobby([a, b]).catch((err) => console.error('[robozzle] match error:', err));
+    return ok(`${a.name} & ${b.name} matched on level ${level}.`);
+  }
+
+  function adminDeletePlayer(name) {
+    const entry = registry.get(name);
+    if (!entry)
+      return fail(`Unknown player "${name}".`);
+
+    registry.delete(name);
+
+    const p = online.get(name);
+    if (p) {
+      leaveQueue(p);
+      if (p.lobby) p.lobby.close(p);
+      send(p, { type: 'kicked', message: 'You were removed by an admin.' });
+      p.ws.close();
+    }
+    return ok(`Player "${name}" deleted.`);
+  }
+
+  async function handleAdmin(player, msg) {
+    let result = null;
+
+    switch (msg.type) {
+      case 'adminLogout':
+        player.isAdmin = false;
+        return;
+      case 'adminRefresh':
+        break;
+      case 'adminSetLevel':
+        result = await adminSetLevel(String(msg.player), msg.level);
+        break;
+      case 'adminSetMode':
+        result = adminSetMode(msg.mode, msg.enabled === true);
+        break;
+      case 'adminMatch':
+        result = Array.isArray(msg.players) && msg.players.length === 2
+          ? adminMatch(String(msg.players[0]), String(msg.players[1]))
+          : fail('Pick two players.');
+        break;
+      case 'adminDeletePlayer':
+        result = adminDeletePlayer(String(msg.player));
+        break;
+      default:
+        return;
+    }
+
+    if (result)
+      send(player, { type: 'adminNotice', ok: result.ok, message: result.message });
+    send(player, buildAdminState());
+  }
+
+  function handleAdminLogin(player, msg) {
+    const now = Date.now();
+    const attempt = loginAttempts.get(player.ip) ?? { count: 0, lockedUntil: 0 };
+
+    if (attempt.lockedUntil > now) {
+      send(player, { type: 'adminLogin', ok: false, message: 'Too many attempts, try again later.' });
+      return;
+    }
+
+    if (isAdminPassword(msg.password)) {
+      loginAttempts.delete(player.ip);
+      player.isAdmin = true;
+      send(player, { type: 'adminLogin', ok: true });
+      send(player, buildAdminState());
+      return;
+    }
+
+    attempt.count++;
+    if (attempt.count >= MAX_LOGIN_FAILURES) {
+      attempt.count = 0;
+      attempt.lockedUntil = now + LOGIN_LOCK_MS;
+    }
+    loginAttempts.set(player.ip, attempt);
+    send(player, { type: 'adminLogin', ok: false, message: 'Wrong password' });
+  }
+
+  // ----------------------------------------------------------- Connexions
+
   wss.on('connection', (ws, req, url) => {
-    const player = { ws, name: 'player', lobby: null, queued: false, level: 1, lastMate: null };
+    const player = {
+      ws,
+      name: 'player',
+      named: false,
+      entry: null,
+      isAdmin: false,
+      ip: getForwardedIp(req) || cleanIp(req.socket.remoteAddress),
+      lobby: null,
+      queued: false,
+      level: 1,
+      lastMate: null,
+    };
     ws.on('error', () => {});
 
     let closed = false;
     let reserved = false;
 
-    const ready = resolveName(req, url).then((base) => {
+    const ready = resolveName(req, url).then(({ name, named }) => {
       if (closed) return;
-      player.name = reserveName(base);
+      player.name = reserveName(name);
+      player.named = named;
       reserved = true;
-      send(player, { type: 'welcome', name: player.name });
+      online.set(player.name, player);
+
+      if (named) {
+        let entry = registry.get(player.name);
+        if (!entry) {
+          entry = { name: player.name, level: 1, pendingLevel: null };
+          registry.set(player.name, entry);
+        }
+        player.entry = entry;
+        player.level = entry.level;
+      }
+
+      send(player, { type: 'welcome', name: player.name, named, modes: { ...modes } });
+
+      if (player.entry && player.entry.pendingLevel) {
+        setProgress(player, player.entry.pendingLevel);
+        player.entry.pendingLevel = null;
+      }
     });
 
     ws.on('close', () => {
       closed = true;
-      if (reserved) usedNames.delete(player.name);
+      if (reserved) {
+        usedNames.delete(player.name);
+        online.delete(player.name);
+      }
+      if (player.entry && registry.get(player.name) === player.entry)
+        player.entry.level = player.level;
       leaveQueue(player);
       if (player.lobby) player.lobby.close(player);
     });
@@ -575,19 +870,46 @@ export function attachGameServer(httpServer, { mapsDir }) {
         const msg = JSON.parse(raw.toString());
         if (!msg || typeof msg.type !== 'string') return;
 
+        if (msg.type === 'adminLogin') {
+          handleAdminLogin(player, msg);
+          return;
+        }
+        if (msg.type.startsWith('admin')) {
+          if (!player.isAdmin) {
+            send(player, { type: 'adminNotice', ok: false, message: 'Not authorized.' });
+            return;
+          }
+          await handleAdmin(player, msg);
+          return;
+        }
+
         switch (msg.type) {
           case 'join':
+          case 'solo': {
             if (player.lobby || player.queued) return;
-            player.level = parseLevel(msg.level);
-            enqueue(player);
-            matchmake();
-            break;
 
-          case 'solo':
-            if (player.lobby || player.queued) return;
+            if (!player.named) {
+              send(player, { type: 'error', message: 'Choose a pseudo to play.' });
+              return;
+            }
+
+            const mode = msg.type === 'join' ? 'duo' : 'solo';
+            if (!modes[mode]) {
+              send(player, {
+                type: 'error',
+                message: `${mode === 'duo' ? 'Duo' : 'Solo'} mode is disabled by an admin.`,
+              });
+              return;
+            }
+
             player.level = parseLevel(msg.level);
-            createLobby([player]);
+            if (mode === 'duo') {
+              enqueue(player);
+              matchmake();
+            } else
+              createLobby([player]);
             break;
+          }
 
           case 'cancel':
             leaveQueue(player);

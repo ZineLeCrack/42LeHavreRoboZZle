@@ -8,6 +8,7 @@ import { Toolbar } from './components/Toolbar'
 import { CallStack } from './components/CallStack'
 import { PopUp } from './components/PopUp'
 import { Menu } from './components/Menu'
+import { Admin } from './components/Admin'
 import { SPACE_BG } from './components/Sprites'
 import { messages } from './messages'
 
@@ -26,9 +27,13 @@ function getSavedPseudo() {
   }
 }
 
+function getUrlPseudo() {
+  return (new URLSearchParams(location.search).get("name") || "").trim();
+}
+
 function getSocketUrl() {
-  // Priorité : ?name= dans l'URL, puis le pseudo enregistré, sinon le serveur devine (hostname).
-  const forced = new URLSearchParams(location.search).get("name") || getSavedPseudo();
+  // Priorité : ?name= dans l'URL, puis le pseudo enregistré.
+  const forced = getUrlPseudo() || getSavedPseudo();
 
   const url = import.meta.env.VITE_WS_URL
     ? new URL(import.meta.env.VITE_WS_URL)
@@ -64,6 +69,13 @@ export function App() {
   const [queued, setQueued] = useState(false);
   const [queueLevel, setQueueLevel] = useState(1);
   const [notice, setNotice] = useState("");
+  const [modes, setModes] = useState({ solo: true, duo: true });
+
+  const [admin, setAdmin] = useState(false);
+  const [showAdmin, setShowAdmin] = useState(false);
+  const [adminState, setAdminState] = useState(null);
+  const [adminError, setAdminError] = useState("");
+  const [adminNotice, setAdminNotice] = useState(null);
 
   const [game, setGame] = useState(null);
 
@@ -72,6 +84,9 @@ export function App() {
   const wsRef = useRef(null);
   const wasConnected = useRef(false);
   const lastSpeedEdit = useRef(0);
+
+  // Un pseudo est obligatoire pour jouer (pseudo enregistré ou ?name= dans l'URL).
+  const hasPseudo = !!(pseudo || getUrlPseudo());
 
   function send(msg) {
     const ws = wsRef.current;
@@ -89,7 +104,12 @@ export function App() {
         case "welcome":
           wasConnected.current = true;
           setName(msg.name);
+          if (msg.modes)
+            setModes(msg.modes);
           setConnected(true);
+          break;
+        case "modes":
+          setModes(msg.modes);
           break;
         case "progress":
           localStorage.setItem("level", String(msg.level));
@@ -117,10 +137,32 @@ export function App() {
           setGame(null);
           setNotice(`${msg.name} left the game.`);
           break;
+        case "kicked":
+          localStorage.removeItem("pseudo");
+          setPseudoState("");
+          setNotice(msg.message);
+          break;
         case "error":
           setQueued(false);
           setGame(null);
           setNotice(msg.message);
+          break;
+        case "adminLogin":
+          if (msg.ok) {
+            setAdmin(true);
+            setShowAdmin(true);
+            setAdminError("");
+          } else {
+            setAdminError(msg.message || "Wrong password");
+          }
+          break;
+        case "adminState":
+          setAdminState(msg);
+          if (msg.modes)
+            setModes(msg.modes);
+          break;
+        case "adminNotice":
+          setAdminNotice({ ok: msg.ok !== false, message: msg.message });
           break;
       }
     }
@@ -141,6 +183,10 @@ export function App() {
         setConnected(false);
         setQueued(false);
         setGame(null);
+        // La session admin est liée à la connexion : elle est perdue.
+        setAdmin(false);
+        setShowAdmin(false);
+        setAdminState(null);
         if (wasConnected.current)
           setNotice("Connection to the server lost.");
         wasConnected.current = false;
@@ -197,8 +243,34 @@ export function App() {
     setSocketKey((k) => k + 1); // reconnexion avec le nouveau pseudo
   };
 
+  const play = (type) => {
+    if (!hasPseudo) {
+      setNotice("Choose a pseudo to play.");
+      return;
+    }
+    send({ type, level: getSavedLevel() });
+  };
+
   const closePopUp = () => send({ type: "popup" });
   const leaveGame = () => send({ type: "leave" });
+
+  // --- Admin ---
+  const adminLogin = (password) => {
+    setAdminError("");
+    send({ type: "adminLogin", password });
+  };
+  const adminLogout = () => {
+    send({ type: "adminLogout" });
+    setAdmin(false);
+    setShowAdmin(false);
+    setAdminState(null);
+    setAdminNotice(null);
+  };
+  const adminRefresh = () => send({ type: "adminRefresh" });
+  const adminSetLevel = (player, level) => send({ type: "adminSetLevel", player, level });
+  const adminToggleMode = (mode, enabled) => send({ type: "adminSetMode", mode, enabled });
+  const adminMatch = (a, b) => send({ type: "adminMatch", players: [a, b] });
+  const adminDelete = (player) => send({ type: "adminDeletePlayer", player });
 
   const popUpContent = game && game.popUp ? getPopUpContent(game.popUp) : { text: "", button: "" };
 
@@ -232,19 +304,40 @@ export function App() {
               </div>
             </>
           ) : (
-            <Menu
-              name={name}
-              pseudo={pseudo}
-              connected={connected}
-              queued={queued}
-              queueLevel={queueLevel}
-              notice={notice}
-              onPlay={() => send({ type: "join", level: getSavedLevel() })}
-              onSolo={() => send({ type: "solo", level: getSavedLevel() })}
-              onCancel={() => send({ type: "cancel" })}
-              onResetProgress={resetProgress}
-              onPseudo={changePseudo}
-            />
+            <>
+              <Menu
+                name={name}
+                pseudo={pseudo}
+                hasPseudo={hasPseudo}
+                connected={connected}
+                queued={queued}
+                queueLevel={queueLevel}
+                notice={notice}
+                modes={modes}
+                isAdmin={admin}
+                adminError={adminError}
+                onPlay={() => play("join")}
+                onSolo={() => play("solo")}
+                onCancel={() => send({ type: "cancel" })}
+                onResetProgress={resetProgress}
+                onPseudo={changePseudo}
+                onAdminLogin={adminLogin}
+                onOpenAdmin={() => setShowAdmin(true)}
+              />
+              {admin && showAdmin ? (
+                <Admin
+                  state={adminState}
+                  notice={adminNotice}
+                  onClose={() => setShowAdmin(false)}
+                  onLogout={adminLogout}
+                  onRefresh={adminRefresh}
+                  onSetLevel={adminSetLevel}
+                  onToggleMode={adminToggleMode}
+                  onMatch={adminMatch}
+                  onDelete={adminDelete}
+                />
+              ) : null}
+            </>
           )}
         </div>
         <div default className="w-screen h-screen flex justify-center items-center text-xl font-semibold text-white bg-[#0b1020]">
