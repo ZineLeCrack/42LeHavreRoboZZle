@@ -17,6 +17,7 @@ export function Composition(props) {
                   current={props.currentInst.x === indexFunc && props.currentInst.y === indexInst}
                   disabled={props.isTeam && ((indexInst + 1) % 2 !== props.playerIndex % 2)}
                   onClick={() => props.onEdit(indexFunc, indexInst)}
+                  readOnly={props.readOnly}
                 />
               ))}
             </div>

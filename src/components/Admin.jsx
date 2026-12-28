@@ -54,7 +54,7 @@ function LevelEditor({ level, onSave }) {
   );
 }
 
-export function Admin({ state, notice, onClose, onLogout, onRefresh, onSetLevel, onToggleMode, onMatch, onDelete }) {
+export function Admin({ state, notice, onClose, onLogout, onRefresh, onSetLevel, onToggleMode, onMatch, onDelete, onSpectate }) {
   const [selected, setSelected] = useState([]);
 
   useEffect(() => {
@@ -146,6 +146,9 @@ export function Admin({ state, notice, onClose, onLogout, onRefresh, onSetLevel,
                   <span className="flex items-center gap-2 text-sm">
                     <span className="px-2 py-0.5 rounded-full bg-white/10 ring-1 ring-white/10 uppercase text-xs">{game.mode}</span>
                     <span className="text-slate-300">Level <span className="text-amber-300 font-bold">{game.level}</span></span>
+                    <button onClick={() => onSpectate(game.players[0])} className={BTN}>
+                      <i className="fa-solid fa-eye mr-1"></i>Watch
+                    </button>
                   </span>
                 </div>
               ))}

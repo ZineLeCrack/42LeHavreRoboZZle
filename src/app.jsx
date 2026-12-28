@@ -9,6 +9,7 @@ import { CallStack } from './components/CallStack'
 import { PopUp } from './components/PopUp'
 import { Menu } from './components/Menu'
 import { Admin } from './components/Admin'
+import { Spectator } from './components/Spectator'
 import { SPACE_BG } from './components/Sprites'
 import { messages } from './messages'
 
@@ -78,6 +79,9 @@ export function App() {
   const [adminNotice, setAdminNotice] = useState(null);
 
   const [game, setGame] = useState(null);
+  // Mode spectateur (admin) : { target, game }, ou null.
+  const [spectate, setSpectate] = useState(null);
+  const watchingRef = useRef(null);
 
   const [selected, setSelected] = useState("");
 
@@ -93,6 +97,21 @@ export function App() {
     if (ws && ws.readyState === 1)
       ws.send(JSON.stringify(msg));
   }
+
+  const watch = (player) => {
+    watchingRef.current = player;
+    // On garde la partie affichée en attendant la réponse du serveur.
+    setSpectate((s) => ({ target: player, game: s ? s.game : null }));
+    send({ type: "adminSpectate", player });
+  };
+
+  const stopWatching = () => {
+    if (!watchingRef.current)
+      return;
+    watchingRef.current = null;
+    setSpectate(null);
+    send({ type: "adminStopSpectate" });
+  };
 
   useEffect(() => {
     let ws = null;
@@ -125,12 +144,19 @@ export function App() {
           setGame(null);
           break;
         case "state":
+          // Ma propre partie démarre : on quitte le mode spectateur.
+          stopWatching();
           setQueued(false);
           setNotice("");
           setGame((prev) => {
             const keepLocalSpeed = prev && Date.now() - lastSpeedEdit.current < 400;
             return { ...msg, deltaTime: keepLocalSpeed ? prev.deltaTime : msg.deltaTime };
           });
+          break;
+        case "spectate":
+          // Ignore les messages arrivés après un arrêt ou un changement de joueur.
+          if (msg.target === watchingRef.current)
+            setSpectate({ target: msg.target, game: msg.game });
           break;
         case "left":
           setQueued(false);
@@ -187,6 +213,8 @@ export function App() {
         setAdmin(false);
         setShowAdmin(false);
         setAdminState(null);
+        watchingRef.current = null;
+        setSpectate(null);
         if (wasConnected.current)
           setNotice("Connection to the server lost.");
         wasConnected.current = false;
@@ -260,6 +288,7 @@ export function App() {
     send({ type: "adminLogin", password });
   };
   const adminLogout = () => {
+    stopWatching();
     send({ type: "adminLogout" });
     setAdmin(false);
     setShowAdmin(false);
@@ -303,6 +332,14 @@ export function App() {
                 <CallStack stack={game.stack} instance={game}></CallStack>
               </div>
             </>
+          ) : spectate && admin ? (
+            <Spectator
+              target={spectate.target}
+              game={spectate.game}
+              popUpText={spectate.game?.popUp ? getPopUpContent(spectate.game.popUp).text : ""}
+              onFollow={watch}
+              onClose={stopWatching}
+            />
           ) : (
             <>
               <Menu
@@ -335,6 +372,7 @@ export function App() {
                   onToggleMode={adminToggleMode}
                   onMatch={adminMatch}
                   onDelete={adminDelete}
+                  onSpectate={watch}
                 />
               ) : null}
             </>

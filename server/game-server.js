@@ -75,7 +75,8 @@ async function readLevel(mapsDir, level) {
 }
 
 class Lobby {
-  constructor(players, mapsDir, requeue) {
+  constructor(players, mapsDir, requeue, notifySpectators) {
+    this.notifySpectators = notifySpectators;
     this.players = players;
     this.mapsDir = mapsDir;
     this.requeue = requeue;
@@ -131,6 +132,7 @@ class Lobby {
         p.ws.send(JSON.stringify({ ...this.snapshot(), playerIndex }));
       }
     }
+    this.notifySpectators(this.players, this.snapshot());
   }
 
   async loadLevel(level) {
@@ -158,6 +160,8 @@ class Lobby {
     this.wake();
     for (const p of this.players)
       p.lobby = null;
+    // La partie n'existe plus : les spectateurs repassent en attente.
+    this.notifySpectators(this.players, null);
   }
 
   close(leaver) {
@@ -506,6 +510,9 @@ export function attachGameServer(httpServer, { mapsDir }) {
   const modes = { solo: true, duo: true };
   // Anti brute-force sur le mot de passe admin (ip -> { count, lockedUntil }).
   const loginAttempts = new Map();
+  // Admins en mode spectateur. Chacun suit un joueur (admin.watching = nom),
+  // ce qui permet de rester avec lui quand il change de partie.
+  const spectators = new Set();
 
   // Si deux joueurs ont le même nom, on ajoute un suffixe : nom, nom-2, nom-3...
   function reserveName(base) {
@@ -545,8 +552,31 @@ export function attachGameServer(httpServer, { mapsDir }) {
     matchmake();
   }
 
+  // ----------------------------------------------------------- Spectateurs
+
+  function notifySpectators(players, game) {
+    for (const admin of spectators) {
+      if (players.some((p) => p.name === admin.watching))
+        send(admin, { type: 'spectate', target: admin.watching, game });
+    }
+  }
+
+  function startSpectating(admin, name) {
+    admin.watching = name;
+    spectators.add(admin);
+    const lobby = online.get(name)?.lobby;
+    // Partie en cours de chargement : l'état arrivera avec le prochain broadcast.
+    const game = lobby && !lobby.closed && lobby.startData ? lobby.snapshot() : null;
+    send(admin, { type: 'spectate', target: name, game });
+  }
+
+  function stopSpectating(admin) {
+    admin.watching = null;
+    spectators.delete(admin);
+  }
+
   async function createLobby(players) {
-    const lobby = new Lobby(players, mapsDir, requeue);
+    const lobby = new Lobby(players, mapsDir, requeue, notifySpectators);
     for (const p of players)
       p.lobby = lobby;
 
@@ -755,6 +785,13 @@ export function attachGameServer(httpServer, { mapsDir }) {
     switch (msg.type) {
       case 'adminLogout':
         player.isAdmin = false;
+        stopSpectating(player);
+        return;
+      case 'adminSpectate':
+        startSpectating(player, String(msg.player));
+        return;
+      case 'adminStopSpectate':
+        stopSpectating(player);
         return;
       case 'adminRefresh':
         break;
@@ -816,6 +853,7 @@ export function attachGameServer(httpServer, { mapsDir }) {
       named: false,
       entry: null,
       isAdmin: false,
+      watching: null,
       ip: getForwardedIp(req) || cleanIp(req.socket.remoteAddress),
       lobby: null,
       queued: false,
@@ -854,6 +892,7 @@ export function attachGameServer(httpServer, { mapsDir }) {
 
     ws.on('close', () => {
       closed = true;
+      stopSpectating(player);
       if (reserved) {
         usedNames.delete(player.name);
         online.delete(player.name);
